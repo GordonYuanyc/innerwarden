@@ -1061,4 +1061,219 @@ mod tests {
         assert_eq!(events[0].key.src_ip, stale_key.src_ip);
         assert_eq!(table.active_flows(), 1);
     }
+
+    // -----------------------------------------------------------------------
+    // probe_protocol completions
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn probe_protocol_remaining_http_methods() {
+        assert_eq!(probe_protocol(b"PUT / HTTP/1.1\r\n"), AppProtocol::Http);
+        assert_eq!(probe_protocol(b"DELETE / HTTP/1.1\r\n"), AppProtocol::Http);
+        assert_eq!(probe_protocol(b"HEAD / HTTP/1.1\r\n"), AppProtocol::Http);
+        assert_eq!(probe_protocol(b"OPTIONS * HTTP/1.1\r\n"), AppProtocol::Http);
+        assert_eq!(probe_protocol(b"PATCH / HTTP/1.1\r\n"), AppProtocol::Http);
+        assert_eq!(
+            probe_protocol(b"CONNECT host:443 HTTP/1.1\r\n"),
+            AppProtocol::Http
+        );
+        assert_eq!(probe_protocol(b"HTTP/2 PRI * HTTP/2.0"), AppProtocol::Http);
+    }
+
+    #[test]
+    fn probe_protocol_smtp_ehlo_and_helo() {
+        assert_eq!(probe_protocol(b"EHLO mail.example.com"), AppProtocol::Smtp);
+        assert_eq!(probe_protocol(b"HELO mail.example.com"), AppProtocol::Smtp);
+    }
+
+    #[test]
+    fn probe_protocol_too_short_returns_unknown() {
+        assert_eq!(probe_protocol(b"ab"), AppProtocol::Unknown);
+        assert_eq!(probe_protocol(b""), AppProtocol::Unknown);
+    }
+
+    // -----------------------------------------------------------------------
+    // StreamBuffer: already-full buffer path
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn stream_buffer_full_silently_drops_but_advances_seq() {
+        let mut buf = StreamBuffer::new(0, 5);
+        buf.add_segment(0, b"hello"); // fills buffer exactly to max
+                                      // to_copy == 0: data unchanged, but total_bytes and next_seq still update
+        let added = buf.add_segment(5, b"world");
+        assert!(added);
+        assert_eq!(buf.data(), b"hello");
+        assert_eq!(buf.total_bytes(), 10);
+        assert_eq!(buf.next_seq, 10);
+    }
+
+    // -----------------------------------------------------------------------
+    // FlowTable::process_packet branches
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn rst_flag_closes_flow_and_emits_event() {
+        let mut table = FlowTable::new(16, 4096);
+        let now = Utc::now();
+        let key = FlowKey {
+            src_ip: 1,
+            dst_ip: 2,
+            src_port: 1000,
+            dst_port: 80,
+            proto: 6,
+        };
+        table.process_packet(key.clone(), 0x10, 0, b"GET / HTTP/1.1\r\n", now);
+        let evt = table.process_packet(key.clone(), 0x04, 16, &[], now); // RST
+        assert!(evt.is_some());
+        assert_eq!(table.active_flows(), 0);
+    }
+
+    #[test]
+    fn syn_ack_with_no_prior_syn_is_ignored() {
+        let mut table = FlowTable::new(16, 4096);
+        let now = Utc::now();
+        let key = FlowKey {
+            src_ip: 1,
+            dst_ip: 2,
+            src_port: 1000,
+            dst_port: 80,
+            proto: 6,
+        };
+        let result = table.process_packet(key.clone(), 0x12, 2000, &[], now); // SYN-ACK, no prior SYN
+        assert!(result.is_none());
+        assert_eq!(table.active_flows(), 0);
+    }
+
+    #[test]
+    fn server_direction_data_is_buffered() {
+        let mut table = FlowTable::new(16, 4096);
+        let now = Utc::now();
+        let key = FlowKey {
+            src_ip: 1,
+            dst_ip: 2,
+            src_port: 1000,
+            dst_port: 80,
+            proto: 6,
+        };
+        let rev = key.reverse();
+        table.process_packet(key.clone(), 0x02, 1000, &[], now); // SYN
+        table.process_packet(rev.clone(), 0x12, 2000, &[], now); // SYN-ACK
+        table.process_packet(rev.clone(), 0x10, 2001, b"HTTP/1.1 200 OK\r\n", now); // server data
+        let evt = table
+            .process_packet(key.clone(), 0x11, 1001, &[], now)
+            .expect("FIN should emit");
+        assert!(!evt.server_data.is_empty());
+    }
+
+    #[test]
+    fn large_payload_triggers_4kb_emit_without_removing_flow() {
+        let mut table = FlowTable::new(16, 1_048_576);
+        let now = Utc::now();
+        let key = FlowKey {
+            src_ip: 5,
+            dst_ip: 6,
+            src_port: 2000,
+            dst_port: 8080,
+            proto: 6,
+        };
+        // SYN establishes the flow so subsequent data packets reach the threshold check
+        table.process_packet(key.clone(), 0x02, 0, &[], now);
+        let big_payload = vec![b'A'; 4096];
+        let evt = table.process_packet(key.clone(), 0x10, 1, &big_payload, now);
+        assert!(evt.is_some());
+        assert_eq!(table.active_flows(), 1); // flow kept for continued tracking
+    }
+
+    // -----------------------------------------------------------------------
+    // flow_event_to_event branches
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn flow_event_to_event_unknown_proto_uses_fallback_arm() {
+        let fe = FlowEvent {
+            key: FlowKey {
+                src_ip: 0x01020304,
+                dst_ip: 0x05060708,
+                src_port: 12345,
+                dst_port: 9999,
+                proto: 6,
+            },
+            app_proto: AppProtocol::Unknown,
+            client_data: b"random bytes".to_vec(),
+            server_data: vec![],
+            started: Utc::now(),
+            duration_ms: 50,
+        };
+        let event = flow_event_to_event(&fe, "host-1");
+        assert_eq!(event.kind, "tcp_stream.flow");
+        assert_eq!(event.host, "host-1");
+        assert_eq!(event.source, "tcp_stream");
+    }
+
+    #[test]
+    fn flow_event_to_event_http_produces_correct_kind() {
+        let fe = FlowEvent {
+            key: FlowKey {
+                src_ip: 1,
+                dst_ip: 2,
+                src_port: 40000,
+                dst_port: 80,
+                proto: 6,
+            },
+            app_proto: AppProtocol::Http,
+            client_data: b"GET /health HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec(),
+            server_data: b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            started: Utc::now(),
+            duration_ms: 10,
+        };
+        let event = flow_event_to_event(&fe, "host-1");
+        assert_eq!(event.kind, "tcp_stream.http");
+    }
+
+    #[test]
+    fn flow_event_to_event_ssh_non_standard_port_noted_in_summary() {
+        let fe = FlowEvent {
+            key: FlowKey {
+                src_ip: 1,
+                dst_ip: 2,
+                src_port: 50000,
+                dst_port: 2222,
+                proto: 6,
+            },
+            app_proto: AppProtocol::Ssh,
+            client_data: b"SSH-2.0-OpenSSH_8.6\r\n".to_vec(),
+            server_data: b"SSH-2.0-OpenSSH_9.0\r\n".to_vec(),
+            started: Utc::now(),
+            duration_ms: 200,
+        };
+        let event = flow_event_to_event(&fe, "host-1");
+        assert_eq!(event.kind, "tcp_stream.ssh");
+        assert!(event.summary.contains("non-standard port"));
+    }
+
+    #[test]
+    fn flow_event_to_event_smb_produces_correct_kind() {
+        let mut smb_data = vec![0u8; 8];
+        smb_data[4] = 0xFF;
+        smb_data[5] = b'S';
+        smb_data[6] = b'M';
+        smb_data[7] = b'B';
+        let fe = FlowEvent {
+            key: FlowKey {
+                src_ip: 1,
+                dst_ip: 2,
+                src_port: 60000,
+                dst_port: 445,
+                proto: 6,
+            },
+            app_proto: AppProtocol::Smb,
+            client_data: smb_data,
+            server_data: vec![],
+            started: Utc::now(),
+            duration_ms: 300,
+        };
+        let event = flow_event_to_event(&fe, "host-1");
+        assert_eq!(event.kind, "tcp_stream.smb");
+    }
 }
